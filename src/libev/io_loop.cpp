@@ -38,6 +38,8 @@
 
 #include <algorithm>
 #include <mutex>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -367,7 +369,7 @@ void IoLoop::ReadWrite(LibEvLoop* loop, IoClient* client, flags_t revents) {
     return;
   }
 
-  if (revents & EV_READ) {
+  if ((revents & EV_READ) && client->ProcessHandshake()) {
     if (observer_) {
       observer_->DataReceived(client);
     }

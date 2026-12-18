@@ -54,6 +54,10 @@ ErrnoError TcpClient::SetBlocking(bool block) {
   return sock_->SetBlocking(block);
 }
 
+bool TcpClient::ProcessHandshake() {
+  return !sock_ || sock_->ProcessHandshake();
+}
+
 ErrnoError TcpClient::DoSingleWrite(const void* data, size_t size, size_t* nwrite_out) {
   if (!sock_) {
     return make_error_perror("TcpClient::DoSingleWrite", EINVAL);

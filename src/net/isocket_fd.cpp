@@ -37,6 +37,10 @@ bool ISocketFd::IsValid() const {
   return GetFd() != INVALID_SOCKET_VALUE;
 }
 
+bool ISocketFd::ProcessHandshake() {
+  return true;
+}
+
 ErrnoError ISocketFd::SetBlocking(bool block) {
   DCHECK(IsValid());
   return set_blocking_socket(GetFd(), block);

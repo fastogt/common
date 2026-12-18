@@ -29,6 +29,10 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <string>
+#include <vector>
+
 #include <common/libev/http/http_client.h>
 #include <common/uri/gurl.h>
 
@@ -40,6 +44,19 @@
 #include <common/threads/thread_manager.h>
 
 #include <common/net/net.h>
+
+#if defined(HAVE_OPENSSL)
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+
+#include <atomic>
+#include <cstdio>
+
+#include <common/net/socket_tcp_tls.h>
+#endif
 
 namespace {
 const common::net::HostAndPort g_hs("localhost", 8013);
@@ -277,3 +294,175 @@ TEST(Libev, Http) {
   tp->Join();
   delete serv;
 }
+
+#if defined(HAVE_OPENSSL)
+namespace {
+const common::net::HostAndPort kTlsHost("127.0.0.1", 8014);
+const char kPing[] = "ping";
+const int kClientTimeoutSec = 3;
+
+class TlsEchoClient : public common::libev::tcp::TcpClient {
+ public:
+  TlsEchoClient(common::libev::IoLoop* server, const common::net::socket_info& info, SSL* ssl)
+      : TcpClient(server, new common::net::TcpTlsSocketHolder(info, ssl)) {}
+};
+
+class TlsEchoServer : public common::libev::tcp::TcpServer {
+ public:
+  TlsEchoServer(common::net::IServerSocketEv* sock, common::libev::IoLoopObserver* observer)
+      : TcpServer(sock, false, observer) {}
+
+  common::libev::tcp::TcpClient* CreateClient(const common::net::socket_info& info, void* user) override {
+    return new TlsEchoClient(this, info, static_cast<SSL*>(user));
+  }
+};
+
+class TlsEchoHandler : public ServerHandler {
+ public:
+  std::atomic<int> closed{0};
+
+  void Closed(common::libev::IoClient* client) override {
+    UNUSED(client);
+    closed++;
+  }
+
+  void DataReceived(common::libev::IoClient* client) override {
+    char buf[64];
+    size_t n = 0;
+    common::ErrnoError err = client->SingleRead(buf, sizeof(buf), &n);
+    if (!err) {
+      size_t written = 0;
+      err = client->Write(buf, n, &written);
+    }
+    if (err) {
+      ignore_result(client->Close());
+      delete client;
+    }
+  }
+};
+
+void WriteSelfSigned(const std::string& cert_path, const std::string& key_path) {
+  EVP_PKEY* pkey = nullptr;
+  EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+  ASSERT_EQ(1, EVP_PKEY_keygen_init(kctx));
+  ASSERT_EQ(1, EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048));
+  ASSERT_EQ(1, EVP_PKEY_keygen(kctx, &pkey));
+  EVP_PKEY_CTX_free(kctx);
+
+  X509* x = X509_new();
+  ASN1_INTEGER_set(X509_get_serialNumber(x), 1);
+  X509_gmtime_adj(X509_getm_notBefore(x), 0);
+  X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+  X509_set_pubkey(x, pkey);
+  ASSERT_NE(0, X509_sign(x, pkey, EVP_sha256()));
+
+  FILE* f = fopen(cert_path.c_str(), "w");
+  ASSERT_TRUE(f);
+  ASSERT_EQ(1, PEM_write_X509(f, x));
+  fclose(f);
+  f = fopen(key_path.c_str(), "w");
+  ASSERT_TRUE(f);
+  ASSERT_EQ(1, PEM_write_PrivateKey(f, pkey, nullptr, nullptr, 0, nullptr, nullptr));
+  fclose(f);
+  X509_free(x);
+  EVP_PKEY_free(pkey);
+}
+
+int ConnectTcp() {
+  common::net::socket_info sc;
+  timeval tv = {kClientTimeoutSec, 0};
+  common::ErrnoError err = common::net::connect(kTlsHost, common::net::ST_SOCK_STREAM, &tv, &sc);
+  if (err) {
+    return -1;
+  }
+  setsockopt(sc.fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  return sc.fd();
+}
+
+SSL* ConnectTls(SSL_CTX* ctx, int fd) {
+  SSL* ssl = SSL_new(ctx);
+  SSL_set_fd(ssl, fd);
+  if (SSL_connect(ssl) != 1) {
+    SSL_free(ssl);
+    return nullptr;
+  }
+  return ssl;
+}
+
+bool PingPong(SSL* ssl) {
+  char buf[sizeof(kPing)] = {0};
+  return ssl && SSL_write(ssl, kPing, sizeof(kPing)) == sizeof(kPing) &&
+         SSL_read(ssl, buf, sizeof(buf)) == sizeof(buf) && memcmp(buf, kPing, sizeof(buf)) == 0;
+}
+
+void TlsClients(common::libev::tcp::TcpServer* serv, TlsEchoHandler* hand, int max_version) {
+  SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+  SSL_CTX_set_max_proto_version(ctx, max_version);
+
+  const int silent = ConnectTcp();
+  EXPECT_GE(silent, 0);
+
+  const int partial = ConnectTcp();
+  EXPECT_EQ(3, send(partial, "\x16\x03\x01", 3, 0));
+
+  const int garbage = ConnectTcp();
+  EXPECT_EQ(18, send(garbage, "GET / HTTP/1.0\r\n\r\n", 18, 0));
+
+  // browsers preconnect: the handshake is done, the request comes later
+  const int preconnected = ConnectTcp();
+  SSL* preconnected_ssl = ConnectTls(ctx, preconnected);
+  EXPECT_TRUE(preconnected_ssl);
+
+  const int good = ConnectTcp();
+  SSL* good_ssl = ConnectTls(ctx, good);
+  EXPECT_TRUE(PingPong(good_ssl));
+  EXPECT_TRUE(PingPong(preconnected_ssl));
+  EXPECT_TRUE(PingPong(good_ssl));
+
+  SSL_free(good_ssl);
+  SSL_free(preconnected_ssl);
+  for (int fd : {silent, partial, garbage, preconnected, good}) {
+    close(fd);
+  }
+  SSL_CTX_free(ctx);
+
+  for (int i = 0; i < 300 && hand->closed < 5; ++i) {
+    common::threads::PlatformThread::Sleep(10);
+  }
+  EXPECT_EQ(5, hand->closed);
+  serv->Stop();
+}
+
+void RunTlsServer(int max_version) {
+  const std::string cert = "/tmp/common_tls_test.crt";
+  const std::string key = "/tmp/common_tls_test.key";
+  WriteSelfSigned(cert, key);
+
+  TlsEchoHandler hand;
+  auto sock = new common::net::ServerSocketEvTcpTls(kTlsHost);
+  common::ErrnoError err = sock->LoadCertificates(cert, key);
+  ASSERT_FALSE(err);
+  std::unique_ptr<TlsEchoServer> serv(new TlsEchoServer(sock, &hand));
+  err = serv->Bind(true);
+  ASSERT_FALSE(err);
+  err = serv->Listen(5);
+  ASSERT_FALSE(err);
+
+  common::libev::tcp::TcpServer* base = serv.get();
+  auto tp = THREAD_MANAGER()->CreateThread(&TlsClients, base, &hand, max_version);
+  ASSERT_TRUE(tp->Start());
+  EXPECT_EQ(EXIT_SUCCESS, serv->Exec());
+  tp->Join();
+  unlink(cert.c_str());
+  unlink(key.c_str());
+}
+}  // namespace
+
+TEST(Libev, StalledTlsClientDoesNotBlockOthersTls13) {
+  RunTlsServer(TLS1_3_VERSION);
+}
+
+TEST(Libev, StalledTlsClientDoesNotBlockOthersTls12) {
+  RunTlsServer(TLS1_2_VERSION);
+}
+#endif

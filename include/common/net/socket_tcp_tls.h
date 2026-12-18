@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <common/net/socket_tcp.h>
 
 typedef struct ssl_st SSL;
@@ -48,6 +50,8 @@ class TcpTlsSocketHolder : public TcpSocketHolder {
   socket_descr_t GetFd() const override;
 
   bool IsValid() const override;
+
+  bool ProcessHandshake() override;
 
  protected:
   void SetSSL(SSL* ssl);
@@ -108,10 +112,14 @@ class ServerSocketTcpTls : public ServerSocketTcp {
   ErrnoError LoadCertificates(const std::string& cert, const std::string& key);
 
   ErrnoError Accept(socket_info* info, SSL** out) WARN_UNUSED_RESULT;
+  // returns a non-blocking socket, finish it with TcpTlsSocketHolder::ProcessHandshake
+  ErrnoError AcceptWithoutHandshake(socket_info* info, SSL** out) WARN_UNUSED_RESULT;
 
   ~ServerSocketTcpTls() override;
 
  private:
+  ErrnoError AcceptSSL(socket_info* info, SSL** out) WARN_UNUSED_RESULT;
+
   SSL_CTX* ctx_;
 
   DISALLOW_COPY_AND_ASSIGN(ServerSocketTcpTls);
@@ -119,7 +127,7 @@ class ServerSocketTcpTls : public ServerSocketTcp {
 
 class ServerSocketEvTcpTls : public IServerSocketEv {
  public:
-  ServerSocketEvTcpTls(const HostAndPort& host);
+  explicit ServerSocketEvTcpTls(const HostAndPort& host);
 
   socket_descr_t GetFd() const override;
 

@@ -32,6 +32,8 @@
 #if defined(HAVE_OPENSSL)
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+
+#include <string>
 #endif
 
 #if defined(HAVE_OPENSSL)
@@ -222,6 +224,21 @@ void TcpTlsSocketHolder::SetFd(socket_descr_t fd) {
   base_class::SetFd(fd);
 }
 
+bool TcpTlsSocketHolder::ProcessHandshake() {
+  if (!ssl_ || SSL_is_init_finished(ssl_)) {
+    return true;
+  }
+
+  ERR_clear_error();  // SSL_get_error also looks at stale errors of other connections
+  const int res = SSL_do_handshake(ssl_);
+  if (res == 1) {
+    return static_cast<bool>(SetBlocking(true));  // on failure let the reader see it and close
+  }
+
+  const int err = SSL_get_error(ssl_, res);
+  return err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE;
+}
+
 void TcpTlsSocketHolder::SetSSL(SSL* ssl) {
   ssl_ = ssl;
 }
@@ -392,7 +409,7 @@ ErrnoError ServerSocketTcpTls::LoadCertificates(const std::string& cert, const s
   return ErrnoError();
 }
 
-ErrnoError ServerSocketTcpTls::Accept(socket_info* info, SSL** out) {
+ErrnoError ServerSocketTcpTls::AcceptSSL(socket_info* info, SSL** out) {
   if (!ctx_) {  // LoadCertificates() was never called; SSL_new(nullptr) would deref null
     return common::make_errno_error("TLS server certificates not loaded", EINVAL);
   }
@@ -409,6 +426,36 @@ ErrnoError ServerSocketTcpTls::Accept(socket_info* info, SSL** out) {
   }
 
   SSL_set_fd(ssl, info->fd());
+  *out = ssl;
+  return ErrnoError();
+}
+
+ErrnoError ServerSocketTcpTls::AcceptWithoutHandshake(socket_info* info, SSL** out) {
+  SSL* ssl = nullptr;
+  ErrnoError err = AcceptSSL(info, &ssl);
+  if (err) {
+    return err;
+  }
+
+  err = set_blocking_socket(info->fd(), false);
+  if (err) {
+    SSL_free(ssl);
+    ignore_result(close(info->fd()));
+    return err;
+  }
+
+  SSL_set_accept_state(ssl);
+  *out = ssl;
+  return ErrnoError();
+}
+
+ErrnoError ServerSocketTcpTls::Accept(socket_info* info, SSL** out) {
+  SSL* ssl = nullptr;
+  ErrnoError err = AcceptSSL(info, &ssl);
+  if (err) {
+    return err;
+  }
+
   int e = SSL_accept(ssl);
   if (e <= 0) {  // 0 is a controlled handshake failure, negative a fatal error - both must fail and close the fd
     int ssl_err = SSL_get_error(ssl, e);
@@ -453,7 +500,7 @@ ErrnoError ServerSocketEvTcpTls::Listen(int backlog) {
 
 ErrnoError ServerSocketEvTcpTls::Accept(socket_info* info, void** user) {
   SSL* out = nullptr;
-  ErrnoError err = sock_.Accept(info, &out);
+  ErrnoError err = sock_.AcceptWithoutHandshake(info, &out);
   if (err) {
     return err;
   }

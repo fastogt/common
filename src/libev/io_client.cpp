@@ -150,6 +150,10 @@ ErrnoError IoClient::SingleRead(void* out_data, size_t max_size, size_t* nread_o
   return err;
 }
 
+bool IoClient::ProcessHandshake() {
+  return true;
+}
+
 ErrnoError IoClient::SetBlocking(bool block) {
   return file_system::set_blocking_descriptor(GetFd(), block);
 }

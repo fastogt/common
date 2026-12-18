@@ -51,6 +51,9 @@ class ISocketFd : public ISocket {
 
   bool IsValid() const override;
 
+  // false means that there is no application data to read yet
+  virtual bool ProcessHandshake();
+
  protected:
   ErrnoError WriteImpl(const void* data, size_t size, size_t* nwrite_out) override WARN_UNUSED_RESULT;
   ErrnoError ReadImpl(void* out_data, size_t max_size, size_t* nread_out) override WARN_UNUSED_RESULT;
